@@ -212,6 +212,37 @@ class Generator:
         return audio
 
 
+def _init_rope_caches(model: Model, device: str) -> None:
+    """Meta-init skips RoPE cache build; rebuild caches on the inference device."""
+    with torch.device(device):
+        for module in model.modules():
+            if not hasattr(module, "rope_init") or not hasattr(module, "is_cache_built"):
+                continue
+            module.is_cache_built = False
+            module.rope_init()
+
+
+def _load_model_mps(model_file: str, config: ModelArgs, dtype: torch.dtype) -> Model:
+    try:
+        from safetensors import safe_open
+    except ImportError as exc:
+        raise ImportError("Install safetensors to load .safetensors checkpoint files") from exc
+
+    with torch.device("meta"):
+        model = Model(config)
+
+    with safe_open(model_file, framework="pt", device="cpu") as f:
+        for key in f.keys():
+            tensor = f.get_tensor(key).to(dtype=dtype)
+            model.load_state_dict({key: tensor}, strict=False, assign=True)
+            del tensor
+
+    model.to(device="mps")
+    _init_rope_caches(model, "mps")
+    model.eval()
+    return model
+
+
 def _state_dict_from_checkpoint(checkpoint: object) -> dict[str, torch.Tensor]:
     if not isinstance(checkpoint, dict):
         raise TypeError(f"Expected checkpoint dict, got {type(checkpoint).__name__}")
@@ -244,22 +275,24 @@ def _load_model(
     else:
         model_file = hf_hub_download(repo_id=model_path_or_repo_id, filename="model.safetensors")
 
-    if os.path.isfile(model_file):
-        model = Model(config)
-        if model_file.endswith(".safetensors"):
-            try:
-                from safetensors.torch import load_file
-            except ImportError as exc:
-                raise ImportError("Install safetensors to load .safetensors checkpoint files") from exc
-
-            state_dict = load_file(model_file, device="cpu")
-        else:
-            checkpoint = torch.load(model_file, map_location="cpu")
-            state_dict = _state_dict_from_checkpoint(checkpoint)
-        model.load_state_dict(state_dict)
-    else:
+    if not os.path.isfile(model_file):
         raise FileNotFoundError(f"Could not resolve model checkpoint: {model_path_or_repo_id}")
 
+    if device == "mps":
+        return _load_model_mps(model_file, config, dtype)
+
+    model = Model(config)
+    if model_file.endswith(".safetensors"):
+        try:
+            from safetensors.torch import load_file
+        except ImportError as exc:
+            raise ImportError("Install safetensors to load .safetensors checkpoint files") from exc
+
+        state_dict = load_file(model_file, device="cpu")
+    else:
+        checkpoint = torch.load(model_file, map_location="cpu")
+        state_dict = _state_dict_from_checkpoint(checkpoint)
+    model.load_state_dict(state_dict)
     model.to(device=device, dtype=dtype)
     model.eval()
     return model
