@@ -1,4 +1,5 @@
 import argparse
+import warnings
 
 import silentcipher
 import torch
@@ -19,10 +20,12 @@ def cli_check_audio() -> None:
 
 def load_watermarker(device: str = "cuda") -> silentcipher.server.Model:
     try:
-        model = silentcipher.get_model(
-            model_type="44.1k",
-            device=device,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=FutureWarning, module="silentcipher.server")
+            model = silentcipher.get_model(
+                model_type="44.1k",
+                device=device,
+            )
     except Exception as exc:
         raise RuntimeError(
             "Failed to load the SilentCipher watermarking model. Miso TTS weights may "
