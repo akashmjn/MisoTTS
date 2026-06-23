@@ -5,19 +5,16 @@ os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
 
 import torch
 import torchaudio  # type: ignore
-from generator import DEFAULT_MISO_TTS_REPO_ID, Segment, load_miso_8b
+from generator import DEFAULT_MISO_TTS_REPO_ID, Segment, load_miso_8b, resolve_inference_config
 
 # Disable Triton compilation
 os.environ["NO_TORCH_COMPILE"] = "1"
 
 
 def main():
-    # Select the best available device, skipping MPS due to float64 limitations.
-    if torch.cuda.is_available():
-        device = "cuda"
-    else:
-        device = "cpu"
-    print(f"Using device: {device}")
+    config = resolve_inference_config()
+    print(f"Model device: {config.model_device} (dtype: {config.dtype})")
+    print(f"Aux device:   {config.aux_device} (Mimi codec, SilentCipher)")
 
     model_source = os.environ.get("MISO_TTS_8B_MODEL", DEFAULT_MISO_TTS_REPO_ID)
     if os.path.exists(model_source):
@@ -29,7 +26,11 @@ def main():
         )
         print("The model will be downloaded and cached automatically if it is not already present.")
 
-    generator = load_miso_8b(device, model_path_or_repo_id=model_source)
+    generator = load_miso_8b(
+        device=config.model_device,
+        dtype=config.dtype,
+        model_path_or_repo_id=model_source,
+    )
 
     conversation = [
         {"text": "I'm just honestly not that into him, you know?", "speaker_id": 0},

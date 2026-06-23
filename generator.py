@@ -20,6 +20,35 @@ patch_bitsandbytes_import_for_unquantized_layers()
 
 
 @dataclass
+class InferenceConfig:
+    model_device: str
+    aux_device: str
+    dtype: torch.dtype
+
+
+def resolve_inference_config(
+    device: Optional[str] = None,
+    dtype: Optional[torch.dtype] = None,
+) -> InferenceConfig:
+    if device is None:
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            device = "cpu"
+
+    if device == "mps":
+        aux_device = "cpu"
+        resolved_dtype = dtype if dtype is not None else torch.float16
+    else:
+        aux_device = device
+        resolved_dtype = dtype if dtype is not None else torch.bfloat16
+
+    return InferenceConfig(model_device=device, aux_device=aux_device, dtype=resolved_dtype)
+
+
+@dataclass
 class Segment:
     speaker: int
     text: str
@@ -48,6 +77,8 @@ class Generator:
     def __init__(
         self,
         model: Model,
+        model_device: str,
+        aux_device: str,
     ):
         self._model = model
         self._model.setup_caches(1)
@@ -55,16 +86,19 @@ class Generator:
         self._text_tokenizer = load_llama3_tokenizer()
         self._frame_size = self._model.config.audio_num_codebooks + 1
 
-        device = next(model.parameters()).device
+        self.model_device = model_device
+        self.aux_device = aux_device
+
         mimi_weight = hf_hub_download(loaders.DEFAULT_REPO, loaders.MIMI_NAME)
-        mimi = loaders.get_mimi(mimi_weight, device=device)
+        mimi = loaders.get_mimi(mimi_weight, device=aux_device)
         mimi.set_num_codebooks(self._model.config.audio_num_codebooks)
         self._audio_tokenizer = mimi
 
-        self._watermarker = load_watermarker(device=device)
+        self._watermarker = load_watermarker(device=aux_device)
 
         self.sample_rate = mimi.sample_rate
-        self.device = device
+        # Backward-compatible alias: inference tensors live on the model device.
+        self.device = model_device
 
     def _tokenize_text_segment(self, text: str, speaker: int) -> Tuple[torch.Tensor, torch.Tensor]:
         frame_tokens = []
@@ -76,8 +110,8 @@ class Generator:
         text_frame[:, -1] = torch.tensor(text_tokens)
         text_frame_mask[:, -1] = True
 
-        frame_tokens.append(text_frame.to(self.device))
-        frame_masks.append(text_frame_mask.to(self.device))
+        frame_tokens.append(text_frame.to(self.model_device))
+        frame_masks.append(text_frame_mask.to(self.model_device))
 
         return torch.cat(frame_tokens, dim=0), torch.cat(frame_masks, dim=0)
 
@@ -88,19 +122,19 @@ class Generator:
         frame_masks = []
 
         # (K, T)
-        audio = audio.to(self.device)
+        audio = audio.to(self.aux_device)
         audio_tokens = self._audio_tokenizer.encode(audio.unsqueeze(0).unsqueeze(0))[0]
         # add EOS frame
-        eos_frame = torch.zeros(audio_tokens.size(0), 1).to(self.device)
+        eos_frame = torch.zeros(audio_tokens.size(0), 1, device=self.aux_device)
         audio_tokens = torch.cat([audio_tokens, eos_frame], dim=1)
 
-        audio_frame = torch.zeros(audio_tokens.size(1), self._frame_size).long().to(self.device)
-        audio_frame_mask = torch.zeros(audio_tokens.size(1), self._frame_size).bool().to(self.device)
+        audio_frame = torch.zeros(audio_tokens.size(1), self._frame_size, device=self.aux_device).long()
+        audio_frame_mask = torch.zeros(audio_tokens.size(1), self._frame_size, device=self.aux_device).bool()
         audio_frame[:, :-1] = audio_tokens.transpose(0, 1)
         audio_frame_mask[:, :-1] = True
 
-        frame_tokens.append(audio_frame)
-        frame_masks.append(audio_frame_mask)
+        frame_tokens.append(audio_frame.to(self.model_device))
+        frame_masks.append(audio_frame_mask.to(self.model_device))
 
         return torch.cat(frame_tokens, dim=0), torch.cat(frame_masks, dim=0)
 
@@ -137,13 +171,13 @@ class Generator:
         tokens.append(gen_segment_tokens)
         tokens_mask.append(gen_segment_tokens_mask)
 
-        prompt_tokens = torch.cat(tokens, dim=0).long().to(self.device)
-        prompt_tokens_mask = torch.cat(tokens_mask, dim=0).bool().to(self.device)
+        prompt_tokens = torch.cat(tokens, dim=0).long().to(self.model_device)
+        prompt_tokens_mask = torch.cat(tokens_mask, dim=0).bool().to(self.model_device)
 
         samples = []
         curr_tokens = prompt_tokens.unsqueeze(0)
         curr_tokens_mask = prompt_tokens_mask.unsqueeze(0)
-        curr_pos = torch.arange(0, prompt_tokens.size(0)).unsqueeze(0).long().to(self.device)
+        curr_pos = torch.arange(0, prompt_tokens.size(0), device=self.model_device).unsqueeze(0).long()
 
         max_seq_len = 2048
         max_context_len = max_seq_len - max_generation_len
@@ -159,13 +193,16 @@ class Generator:
 
             samples.append(sample)
 
-            curr_tokens = torch.cat([sample, torch.zeros(1, 1).long().to(self.device)], dim=1).unsqueeze(1)
+            curr_tokens = torch.cat(
+                [sample, torch.zeros(1, 1, device=self.model_device).long()], dim=1
+            ).unsqueeze(1)
             curr_tokens_mask = torch.cat(
-                [torch.ones_like(sample).bool(), torch.zeros(1, 1).bool().to(self.device)], dim=1
+                [torch.ones_like(sample).bool(), torch.zeros(1, 1, device=self.model_device).bool()], dim=1
             ).unsqueeze(1)
             curr_pos = curr_pos[:, -1:] + 1
 
-        audio = self._audio_tokenizer.decode(torch.stack(samples).permute(1, 2, 0)).squeeze(0).squeeze(0)
+        sample_codes = torch.stack(samples).permute(1, 2, 0).to(self.aux_device)
+        audio = self._audio_tokenizer.decode(sample_codes).squeeze(0).squeeze(0)
 
         # This applies an imperceptible watermark to identify audio as AI-generated.
         # If using Miso TTS in another application, use your own private key and keep it secret.
@@ -229,10 +266,16 @@ def _load_model(
 
 
 def load_miso_8b(
-    device: str = "cuda",
+    device: Optional[str] = None,
     model_path_or_repo_id: Optional[str] = None,
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: Optional[torch.dtype] = None,
 ) -> Generator:
+    config = resolve_inference_config(device=device, dtype=dtype)
     source = model_path_or_repo_id or os.environ.get("MISO_TTS_8B_MODEL", DEFAULT_MISO_TTS_REPO_ID)
-    model = _load_model(source, MISO_TTS_8B_CONFIG, device=device, dtype=dtype)
-    return Generator(model)
+    model = _load_model(
+        source,
+        MISO_TTS_8B_CONFIG,
+        device=config.model_device,
+        dtype=config.dtype,
+    )
+    return Generator(model, model_device=config.model_device, aux_device=config.aux_device)
